@@ -1,4 +1,5 @@
 import os
+import re
 import glob
 import json
 import base64
@@ -117,6 +118,19 @@ def read_pdf(file_path):
         return ""
 
 
+STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "for",
+    "from", "has", "have", "how", "i", "in", "is", "it", "me", "my", "of",
+    "on", "or", "please", "tell", "that", "the", "this", "to", "what",
+    "when", "where", "which", "who", "why", "will", "with", "you", "your",
+}
+
+
+def _tokenize_keywords(text):
+    words = re.findall(r"\b[a-z0-9]{2,}\b", text.lower())
+    return [w for w in words if w not in STOPWORDS]
+
+
 def load_knowledge_base():
     """Load PDFs into knowledge base"""
     global knowledge_base
@@ -124,7 +138,19 @@ def load_knowledge_base():
     try:
         os.makedirs(KB_DIR, exist_ok=True)
 
-        pdf_files = glob.glob(os.path.join(KB_DIR, "*.pdf"))
+        search_dirs = [KB_DIR]
+        bundled_dir = os.path.join(BASE_DIR, "knowledge-base")
+        if bundled_dir != KB_DIR and os.path.isdir(bundled_dir):
+            search_dirs.append(bundled_dir)
+
+        pdf_files = []
+        seen_names = set()
+        for d in search_dirs:
+            for path in glob.glob(os.path.join(d, "*.pdf")):
+                name = os.path.basename(path)
+                if name not in seen_names:
+                    seen_names.add(name)
+                    pdf_files.append(path)
 
         if not pdf_files:
             print("ℹ️  No PDFs in knowledge base")
@@ -139,7 +165,7 @@ def load_knowledge_base():
             print(f"   📄 Reading: {filename}")
             content = read_pdf(pdf_file)
 
-            if content:
+            if content and content.strip():
                 chunks = split_text(content)
                 knowledge_base.append(
                     {
@@ -161,30 +187,32 @@ def load_knowledge_base():
 
 
 def search_knowledge_base(query, top_k=3):
-    """Simple keyword search in knowledge base"""
+    """Keyword search in knowledge base with stopword filtering and frequency scoring"""
     if not knowledge_base:
         return []
 
-    query_lower = query.lower()
-    query_words = set(query_lower.split())
+    query_keywords = set(_tokenize_keywords(query))
+    if not query_keywords:
+        query_keywords = set(re.findall(r"\b[a-z0-9]+\b", query.lower()))
 
     results = []
     for doc in knowledge_base:
         for i, chunk in enumerate(doc["chunks"]):
-            chunk_lower = chunk.lower()
-            # Simple scoring based on word matches
-            matches = sum(1 for word in query_words if word in chunk_lower)
-            if matches > 0:
+            chunk_tokens = re.findall(r"\b[a-z0-9]{2,}\b", chunk.lower())
+            chunk_token_set = set(chunk_tokens)
+            distinct_matches = sum(1 for kw in query_keywords if kw in chunk_token_set)
+            if distinct_matches > 0:
+                freq_score = sum(chunk_tokens.count(kw) for kw in query_keywords)
+                score = (distinct_matches * 10) + freq_score
                 results.append(
                     {
                         "filename": doc["filename"],
                         "chunk": chunk,
-                        "score": matches,
+                        "score": score,
                         "chunk_index": i,
                     }
                 )
 
-    # Sort by score and return top_k
     results.sort(key=lambda x: x["score"], reverse=True)
     return results[:top_k]
 
@@ -268,8 +296,9 @@ def generate_chat_response(history, user_message):
     system_message = (
         "You are an expert tourist assistant and travel guide. "
         "Provide helpful, accurate information about destinations, attractions, "
-        "travel tips, and local culture. Keep responses concise (2-4 sentences) "
-        "unless asked for details. Be friendly and enthusiastic."
+        "travel tips, and local culture. If relevant information from uploaded "
+        "documents is provided, prioritize it to answer the user's question accurately. "
+        "Keep responses concise (2-4 sentences) unless asked for details. Be friendly and enthusiastic."
     )
 
     # Build context from history
@@ -305,7 +334,7 @@ def generate_chat_response(history, user_message):
     if kb_results:
         kb_context = "\n\nRelevant information from uploaded documents:\n"
         for result in kb_results:
-            kb_context += f"\nFrom {result['filename']}:\n{result['chunk'][:300]}...\n"
+            kb_context += f"\nFrom {result['filename']}:\n{result['chunk']}\n"
 
     # Build final prompt
     full_prompt = f"{context}User: {user_message}{attraction_context}{kb_context}"
