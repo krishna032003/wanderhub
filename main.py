@@ -366,6 +366,60 @@ def search_attractions(location):
         return {"error": str(e)}
 
 
+def fetch_live_weather(location_name, coordinates=None):
+    """Fetch current weather using free Open-Meteo API (no key required)"""
+    try:
+        lat = coordinates.get("lat") if coordinates else None
+        lng = coordinates.get("lng") if coordinates else None
+
+        if lat is None or lng is None:
+            query_city = location_name.split(",")[0].strip()
+            geo = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": query_city, "count": 1, "language": "en", "format": "json"},
+                timeout=8,
+            ).json()
+            results = geo.get("results") or []
+            if not results:
+                return None
+            lat = results[0]["latitude"]
+            lng = results[0]["longitude"]
+
+        wx = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={"latitude": lat, "longitude": lng, "current_weather": "true"},
+            timeout=8,
+        ).json()
+        cw = wx.get("current_weather")
+        if not cw:
+            return None
+
+        code = cw.get("weathercode", 0)
+        if code == 0:
+            desc = "Clear"
+        elif code in (1, 2, 3):
+            desc = "Partly Cloudy"
+        elif code in (45, 48):
+            desc = "Foggy"
+        elif code in (51, 53, 55, 61, 63, 65, 80, 81, 82):
+            desc = "Rainy"
+        elif code in (71, 73, 75, 85, 86):
+            desc = "Snowy"
+        elif code >= 95:
+            desc = "Stormy"
+        else:
+            desc = "Mild"
+
+        return {
+            "temp_c": round(cw["temperature"]),
+            "condition": desc,
+            "location": location_name,
+        }
+    except Exception as e:
+        print(f"⚠️  Weather lookup skipped: {e}")
+        return None
+
+
 def extract_location(message):
     """Extract location using Gemini"""
     prompt = (
@@ -447,7 +501,10 @@ def generate_chat_response(history, user_message):
             kb_context += f"\nFrom {result['filename']}:\n{result['chunk']}\n"
 
     # Build final prompt
-    full_prompt = f"{context}User: {user_message}{attraction_context}{kb_context}"
+    destination_context = (
+        f"\nActive Destination: {current_location}\n" if current_location else ""
+    )
+    full_prompt = f"{context}{destination_context}User: {user_message}{attraction_context}{kb_context}"
 
     # Generate response
     reply = call_gemini_api(full_prompt, system_message)
@@ -564,9 +621,13 @@ def api_text_to_speech():
         if not text:
             return jsonify({"error": "No text to speak"}), 400
 
-        print(f"🔊 Generating speech: {text[:50]}...")
+        # Strip basic markdown so TTS reads naturally
+        clean_text = re.sub(r"[*_`#>-]+", " ", text)
+        clean_text = re.sub(r"\s+", " ", clean_text).strip()
 
-        tts = gTTS(text=text, lang="en", slow=False)
+        print(f"🔊 Generating speech: {clean_text[:50]}...")
+
+        tts = gTTS(text=clean_text, lang="en", slow=False)
         audio_stream = BytesIO()
         tts.write_to_fp(audio_stream)
         audio_stream.seek(0)
@@ -605,6 +666,7 @@ def api_set_location():
 
         current_location = attractions_data["location"]
         last_identified_location = current_location
+        weather = fetch_live_weather(current_location, attractions_data.get("coordinates"))
 
         print(f"✅ Location set: {current_location}")
 
@@ -614,6 +676,7 @@ def api_set_location():
                 "location": current_location,
                 "coordinates": attractions_data.get("coordinates"),
                 "attractions_found": len(attractions_data.get("attractions", [])),
+                "weather": weather,
             }
         )
 
