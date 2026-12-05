@@ -32,7 +32,11 @@ def split_text(text, chunk_size=1000, chunk_overlap=200):
 
 # Initialize environment
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-KB_DIR = os.path.join(BASE_DIR, "knowledge-base")
+KB_DIR = (
+    os.path.join("/tmp", "knowledge-base")
+    if os.environ.get("VERCEL")
+    else os.path.join(BASE_DIR, "knowledge-base")
+)
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 print("=" * 60)
