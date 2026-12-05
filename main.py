@@ -82,7 +82,7 @@ def call_gemini_api(prompt, system_message=None):
 
     payload = {
         "contents": [{"parts": [{"text": full_prompt}]}],
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1024},
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
     }
 
     headers = {"Content-Type": "application/json"}
@@ -103,19 +103,90 @@ def call_gemini_api(prompt, system_message=None):
     raise RuntimeError(f"Gemini API Error ({response.status_code}): {error_detail}")
 
 
+def extract_pdf_with_gemini(file_path):
+    """Fallback for scanned/image-based PDFs using Gemini multimodal API"""
+    if not GOOGLE_API_KEY:
+        return ""
+
+    try:
+        file_size = os.path.getsize(file_path)
+        if file_size > 18 * 1024 * 1024:
+            print(f"⚠️  PDF too large for inline Gemini extraction ({file_size} bytes)")
+            return ""
+
+        with open(file_path, "rb") as f:
+            pdf_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"inlineData": {"mimeType": "application/pdf", "data": pdf_b64}},
+                        {
+                            "text": (
+                                "Extract all text, prices, inclusions, exclusions, "
+                                "schedules, locations, and details from this PDF document "
+                                "accurately. Preserve headings, bullet points, and numbers."
+                            )
+                        },
+                    ]
+                }
+            ],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 8192},
+        }
+        response = requests.post(
+            f"{url}?key={GOOGLE_API_KEY}",
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=90,
+        )
+        if response.status_code == 200:
+            data = response.json()
+            extracted = data["candidates"][0]["content"]["parts"][0]["text"]
+            print(f"✅ Gemini extracted {len(extracted)} chars from {os.path.basename(file_path)}")
+            return extracted
+        print(f"❌ Gemini PDF extraction error ({response.status_code}): {response.text[:200]}")
+        return ""
+    except Exception as e:
+        print(f"❌ Gemini PDF extraction exception: {e}")
+        return ""
+
+
 def read_pdf(file_path):
-    """Extract text from PDF"""
+    """Extract text from PDF, falling back to Gemini for scanned/image PDFs"""
+    cache_path = f"{file_path}.txt"
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as cf:
+                cached = cf.read()
+            if cached.strip():
+                return cached
+        except Exception:
+            pass
+
+    text = ""
     try:
         pdf_reader = PdfReader(file_path)
-        text = ""
         for page in pdf_reader.pages:
             page_text = page.extract_text()
             if page_text:
                 text += page_text + "\n"
-        return text
     except Exception as e:
-        print(f"❌ Error reading PDF: {e}")
-        return ""
+        print(f"❌ Error reading PDF with pypdf: {e}")
+
+    if len(text.strip()) < 50:
+        print(f"🔍 Low/empty selectable text in {os.path.basename(file_path)}, using Gemini OCR fallback...")
+        gemini_text = extract_pdf_with_gemini(file_path)
+        if gemini_text.strip():
+            text = gemini_text
+            try:
+                with open(cache_path, "w", encoding="utf-8") as cf:
+                    cf.write(text)
+            except Exception as ce:
+                print(f"⚠️  Could not cache extracted text: {ce}")
+
+    return text
 
 
 STOPWORDS = {
@@ -330,7 +401,19 @@ def generate_chat_response(history, user_message):
 
     # Search knowledge base
     kb_context = ""
-    kb_results = search_knowledge_base(user_message)
+    kb_results = search_knowledge_base(user_message, top_k=5)
+    if not kb_results and knowledge_base:
+        # Fallback for broad queries (e.g. "summarize the brochure")
+        for doc in knowledge_base:
+            for idx, chunk in enumerate(doc["chunks"][:3]):
+                kb_results.append(
+                    {
+                        "filename": doc["filename"],
+                        "chunk": chunk,
+                        "score": 1,
+                        "chunk_index": idx,
+                    }
+                )
     if kb_results:
         kb_context = "\n\nRelevant information from uploaded documents:\n"
         for result in kb_results:
@@ -604,6 +687,9 @@ def api_delete_document(filename):
             return jsonify({"error": "File not found"}), 404
 
         os.remove(filepath)
+        cache_path = f"{filepath}.txt"
+        if os.path.exists(cache_path):
+            os.remove(cache_path)
         print(f"🗑️  Deleted: {safe_name}")
 
         status = load_knowledge_base()
