@@ -2,6 +2,7 @@ import os
 import glob
 import json
 import base64
+import tempfile
 from io import BytesIO
 from datetime import datetime
 from dotenv import load_dotenv
@@ -9,6 +10,7 @@ from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
 from pypdf import PdfReader
 import requests
+from werkzeug.utils import secure_filename
 
 
 # Basic text splitting (no langchain dependency)
@@ -29,15 +31,18 @@ def split_text(text, chunk_size=1000, chunk_overlap=200):
 
 
 # Initialize environment
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+KB_DIR = os.path.join(BASE_DIR, "knowledge-base")
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 print("=" * 60)
 print("🚀 Tourist Assistant Backend Server")
 print("=" * 60)
 
-# Load API keys
+# Load API keys & model config
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 GOOGLE_PLACES_API_KEY = os.getenv("GOOGLE_PLACES_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 if not GOOGLE_API_KEY:
     print("⚠️  WARNING: GOOGLE_API_KEY not found")
@@ -62,35 +67,35 @@ conversation_history = []
 def call_gemini_api(prompt, system_message=None):
     """Call Google Gemini API directly"""
     if not GOOGLE_API_KEY:
-        return "API key not configured"
+        raise RuntimeError("GOOGLE_API_KEY is not configured")
 
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
+    full_prompt = prompt
+    if system_message:
+        full_prompt = f"{system_message}\n\n{prompt}"
+
+    payload = {
+        "contents": [{"parts": [{"text": full_prompt}]}],
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1024},
+    }
+
+    headers = {"Content-Type": "application/json"}
+    response = requests.post(
+        f"{url}?key={GOOGLE_API_KEY}", json=payload, headers=headers, timeout=30
+    )
+
+    if response.status_code == 200:
+        data = response.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+
+    error_detail = response.text
     try:
-        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp:generateContent"
-
-        full_prompt = prompt
-        if system_message:
-            full_prompt = f"{system_message}\n\n{prompt}"
-
-        payload = {
-            "contents": [{"parts": [{"text": full_prompt}]}],
-            "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1024},
-        }
-
-        headers = {"Content-Type": "application/json"}
-        response = requests.post(
-            f"{url}?key={GOOGLE_API_KEY}", json=payload, headers=headers, timeout=30
-        )
-
-        if response.status_code == 200:
-            data = response.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"]
-        else:
-            print(f"❌ Gemini API error: {response.status_code}")
-            return f"API Error: {response.status_code}"
-
-    except Exception as e:
-        print(f"❌ Gemini API exception: {e}")
-        return f"Error: {str(e)}"
+        error_detail = response.json().get("error", {}).get("message", response.text)
+    except ValueError:
+        pass
+    print(f"❌ Gemini API error ({response.status_code}): {error_detail}")
+    raise RuntimeError(f"Gemini API Error ({response.status_code}): {error_detail}")
 
 
 def read_pdf(file_path):
@@ -113,10 +118,9 @@ def load_knowledge_base():
     global knowledge_base
 
     try:
-        kb_dir = "knowledge-base"
-        os.makedirs(kb_dir, exist_ok=True)
+        os.makedirs(KB_DIR, exist_ok=True)
 
-        pdf_files = glob.glob(os.path.join(kb_dir, "*.pdf"))
+        pdf_files = glob.glob(os.path.join(KB_DIR, "*.pdf"))
 
         if not pdf_files:
             print("ℹ️  No PDFs in knowledge base")
@@ -241,8 +245,11 @@ def extract_location(message):
         f'Text: "{message}"'
     )
 
-    location = call_gemini_api(prompt)
-    location = location.strip()
+    try:
+        location = call_gemini_api(prompt).strip()
+    except Exception as e:
+        print(f"⚠️  Location extraction skipped: {e}")
+        return None
 
     if location.lower() in ["none", "not specified", "n/a", "no location"]:
         return None
@@ -321,6 +328,11 @@ def generate_chat_response(history, user_message):
 # --- API Endpoints ---
 
 
+@app.route("/", methods=["GET"])
+def root_check():
+    return jsonify({"status": "running", "service": "WanderGuide Backend"})
+
+
 @app.route("/api/health", methods=["GET"])
 def health_check():
     return jsonify(
@@ -364,12 +376,14 @@ def api_transcribe():
     if "audio" not in request.files:
         return jsonify({"error": "No audio file"}), 400
 
+    temp_wav = None
     try:
         import speech_recognition as sr
         from pydub import AudioSegment
 
         audio_file = request.files["audio"]
-        temp_wav = "temp_audio.wav"
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            temp_wav = tmp.name
 
         # Convert to WAV
         sound = AudioSegment.from_file(audio_file)
@@ -389,8 +403,8 @@ def api_transcribe():
     except ImportError:
         return jsonify({"error": "Speech recognition not installed"}), 503
     except Exception as e:
-        if os.path.exists("temp_audio.wav"):
-            os.remove("temp_audio.wav")
+        if temp_wav and os.path.exists(temp_wav):
+            os.remove(temp_wav)
         print(f"❌ Transcription error: {e}")
         return jsonify({"error": str(e)}), 500
 
@@ -486,11 +500,12 @@ def api_upload_document():
         return jsonify({"error": "Only PDF files allowed"}), 400
 
     try:
-        kb_dir = "knowledge-base"
-        os.makedirs(kb_dir, exist_ok=True)
+        os.makedirs(KB_DIR, exist_ok=True)
 
-        filename = file.filename
-        filepath = os.path.join(kb_dir, filename)
+        filename = secure_filename(file.filename)
+        if not filename:
+            return jsonify({"error": "Invalid filename"}), 400
+        filepath = os.path.join(KB_DIR, filename)
 
         if os.path.exists(filepath):
             return jsonify({"error": f"File '{filename}' already exists"}), 409
@@ -515,10 +530,9 @@ def api_upload_document():
 @app.route("/api/documents/list", methods=["GET"])
 def api_list_documents():
     try:
-        kb_dir = "knowledge-base"
-        os.makedirs(kb_dir, exist_ok=True)
+        os.makedirs(KB_DIR, exist_ok=True)
 
-        pdf_files = glob.glob(os.path.join(kb_dir, "*.pdf"))
+        pdf_files = glob.glob(os.path.join(KB_DIR, "*.pdf"))
 
         documents = []
         for pdf_file in pdf_files:
@@ -548,18 +562,20 @@ def api_list_documents():
 @app.route("/api/documents/delete/<filename>", methods=["DELETE"])
 def api_delete_document(filename):
     try:
-        kb_dir = "knowledge-base"
-        filepath = os.path.join(kb_dir, filename)
+        safe_name = secure_filename(filename)
+        if not safe_name:
+            return jsonify({"error": "Invalid filename"}), 400
+        filepath = os.path.join(KB_DIR, safe_name)
 
         if not os.path.exists(filepath):
             return jsonify({"error": "File not found"}), 404
 
         os.remove(filepath)
-        print(f"🗑️  Deleted: {filename}")
+        print(f"🗑️  Deleted: {safe_name}")
 
         status = load_knowledge_base()
 
-        return jsonify({"success": True, "filename": filename, "status": status})
+        return jsonify({"success": True, "filename": safe_name, "status": status})
 
     except Exception as e:
         print(f"❌ Delete error: {e}")
@@ -577,10 +593,14 @@ def api_refresh_knowledge_base():
         return jsonify({"error": str(e)}), 500
 
 
+# Initialize knowledge base at module load (needed for gunicorn / production)
+print("\n🔧 Initializing knowledge base...")
+load_knowledge_base()
+
 # --- Server Startup ---
 if __name__ == "__main__":
-    print("\n🔧 Initializing knowledge base...")
-    load_knowledge_base()
+    port = int(os.environ.get("PORT", 8000))
+    debug = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
 
     print("\n" + "=" * 60)
     print("✅ Server ready!")
@@ -597,7 +617,7 @@ if __name__ == "__main__":
     print("   • Delete Document:   DELETE /api/documents/delete/<name>")
     print("   • Refresh KB:        POST /api/documents/refresh")
     print("=" * 60)
-    print(f"🌐 Server: http://localhost:8000")
+    print(f"🌐 Server: http://0.0.0.0:{port}")
     print("=" * 60 + "\n")
 
-    app.run(host="0.0.0.0", port=8000, debug=True, threaded=True)
+    app.run(host="0.0.0.0", port=port, debug=debug, threaded=True)
