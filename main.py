@@ -288,10 +288,36 @@ def search_knowledge_base(query, top_k=3):
     return results[:top_k]
 
 
+def search_attractions_with_gemini(location):
+    """Fallback destination lookup when Google Places API is unavailable or denied"""
+    if not GOOGLE_API_KEY:
+        return {"location": location.strip(), "coordinates": None, "attractions": []}
+
+    try:
+        prompt = (
+            f"Normalize this travel destination name (e.g. 'paris' -> 'Paris, France') "
+            f"and list up to 5 top tourist attractions there. "
+            f'Return ONLY valid JSON: {{"location": "...", "attractions": [{{"name": "...", "rating": "4.7"}}]}}\n\n'
+            f'Destination: "{location}"'
+        )
+        raw = call_gemini_api(prompt).strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
+        parsed = json.loads(raw)
+        return {
+            "location": parsed.get("location") or location.strip(),
+            "coordinates": None,
+            "attractions": parsed.get("attractions", []),
+        }
+    except Exception as e:
+        print(f"⚠️  Gemini destination fallback used raw name: {e}")
+        return {"location": location.strip(), "coordinates": None, "attractions": []}
+
+
 def search_attractions(location):
-    """Search Google Places API"""
+    """Search Google Places API, falling back to Gemini if Places API is unavailable"""
     if not GOOGLE_PLACES_API_KEY:
-        return {"error": "Places API not configured"}
+        return search_attractions_with_gemini(location)
 
     try:
         # Geocode
@@ -300,8 +326,9 @@ def search_attractions(location):
         geocode_response = requests.get(geocode_url, params=geocode_params, timeout=10)
         geocode_data = geocode_response.json()
 
-        if geocode_data["status"] != "OK":
-            return {"error": f"Location not found: {location}"}
+        if geocode_data.get("status") != "OK":
+            print(f"⚠️  Places Geocode status={geocode_data.get('status')}, falling back to Gemini")
+            return search_attractions_with_gemini(location)
 
         location_data = geocode_data["results"][0]
         lat = location_data["geometry"]["location"]["lat"]
